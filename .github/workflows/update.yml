@@ -4,8 +4,6 @@ on:
   schedule:
     # KST 09:00-16:59, Mon-Fri, every 20 minutes (UTC 00:00-07:59)
     - cron: '*/20 0-7 * * 1-5'
-    # KST 17:30-20:30 after-hours session, hourly
-    - cron: '30 8-11 * * 1-5'
     # KST 07:15 Tue-Sat, picks up the US close
     - cron: '15 22 * * 1-5'
   push:

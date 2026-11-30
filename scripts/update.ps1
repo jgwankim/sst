@@ -74,45 +74,66 @@ $prevBase = Read-Prev $basePath
 $nowIso = [DateTimeOffset]::UtcNow.ToOffset($kst).ToString('yyyy-MM-ddTHH:mm:sszzz')
 
 # ---------------------------------------------------------------- quote (required)
+# Only the regular session (09:00-15:30 KST) is tracked. Outside it, naver reports the NXT pre- or after-market
+# price, so the quote then comes from Yahoo, which carries the regular session only (the last close).
+$nowK = [DateTimeOffset]::UtcNow.ToOffset($kst)
+$clockRegular = ($nowK.DayOfWeek -ne [DayOfWeek]::Saturday) -and ($nowK.DayOfWeek -ne [DayOfWeek]::Sunday) -and
+  ($nowK.TimeOfDay -ge [TimeSpan]::FromHours(9)) -and ($nowK.TimeOfDay -lt [TimeSpan]::FromMinutes(930))
+
+# Regular-session quote from Yahoo's daily chart: the latest price and the change from the bar before it.
+function Get-YahooQuote([string]$symbol) {
+  $m = (Get-Json ('https://query1.finance.yahoo.com/v8/finance/chart/' + $symbol + '?range=5d&interval=1d')).chart.result[0]
+  $cl = @($m.indicators.quote[0].close | Where-Object { $null -ne $_ })
+  $price = [double]$m.meta.regularMarketPrice
+  if ($price -le 0) { throw 'bad price' }
+  $prevC = $null
+  if ($cl.Count -ge 2) { $prevC = [double]$cl[$cl.Count - 2] }
+  return [ordered]@{
+    price = $price
+    change = $(if ($null -ne $prevC) { $price - $prevC } else { $null })
+    changePct = $(if ($null -ne $prevC -and $prevC -gt 0) { [Math]::Round(($price / $prevC - 1) * 100, 2) } else { $null })
+    prevClose = $prevC
+    high = To-Num $m.meta.regularMarketDayHigh; low = To-Num $m.meta.regularMarketDayLow
+    volume = To-Num $m.meta.regularMarketVolume
+    tradedAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$m.meta.regularMarketTime).ToOffset($kst).ToString('yyyy-MM-ddTHH:mm:sszzz')
+  }
+}
+
 $quote = $null
+$regular = $clockRegular   # whether the regular session is trading now; naver's own flag wins when it answers
 try {
   $pollText = Get-Text 'https://polling.finance.naver.com/api/realtime/domestic/stock/005930'
   $p = ($pollText | ConvertFrom-Json).datas[0]
-  $price = To-Num $p.closePriceRaw
-  if ($null -eq $price) { $price = To-Num $p.closePrice }
-  $chg = To-Signed $p.compareToPreviousClosePrice $p.compareToPreviousPrice.name
-  $pct = To-Signed $p.fluctuationsRatio $p.compareToPreviousPrice.name
-  if ($null -eq $price -or $price -le 0) { throw 'bad price' }
-  $quote = [ordered]@{
-    price = $price; change = $chg; changePct = $pct
-    prevClose = $(if ($null -ne $chg) { $price - $chg } else { $null })
-    open = To-Num $p.openPrice; high = To-Num $p.highPrice; low = To-Num $p.lowPrice
-    volume = To-Num $p.accumulatedTradingVolume
-    marketCap = To-Num $p.marketValueFullRaw
-    marketStatus = [string]$p.marketStatus
-    session = [string]$p.marketSessionType
-    tradedAt = (Get-RawField $pollText 'localTradedAt')
-    source = 'naver'
+  $regular = ([string]$p.marketSessionType) -match 'regular'
+  if ($regular) {
+    $price = To-Num $p.closePriceRaw
+    if ($null -eq $price) { $price = To-Num $p.closePrice }
+    $chg = To-Signed $p.compareToPreviousClosePrice $p.compareToPreviousPrice.name
+    $pct = To-Signed $p.fluctuationsRatio $p.compareToPreviousPrice.name
+    if ($null -eq $price -or $price -le 0) { throw 'bad price' }
+    $quote = [ordered]@{
+      price = $price; change = $chg; changePct = $pct
+      prevClose = $(if ($null -ne $chg) { $price - $chg } else { $null })
+      open = To-Num $p.openPrice; high = To-Num $p.highPrice; low = To-Num $p.lowPrice
+      volume = To-Num $p.accumulatedTradingVolume
+      marketCap = To-Num $p.marketValueFullRaw
+      marketStatus = [string]$p.marketStatus
+      session = [string]$p.marketSessionType
+      tradedAt = (Get-RawField $pollText 'localTradedAt')
+      source = 'naver'
+    }
   }
 } catch { [void]$errors.Add("quote-naver: $($_.Exception.Message)") }
 
 if ($null -eq $quote) {
   try {
-    $m = (Get-Json 'https://query1.finance.yahoo.com/v8/finance/chart/005930.KS?range=5d&interval=1d').chart.result[0]
-    $cl = @($m.indicators.quote[0].close | Where-Object { $null -ne $_ })
-    $price = [double]$m.meta.regularMarketPrice
-    if ($price -le 0) { throw 'bad price' }
-    $prevC = $null
-    if ($cl.Count -ge 2) { $prevC = [double]$cl[$cl.Count - 2] }
+    $y = Get-YahooQuote '005930.KS'
     $quote = [ordered]@{
-      price = $price
-      change = $(if ($null -ne $prevC) { $price - $prevC } else { $null })
-      changePct = $(if ($null -ne $prevC -and $prevC -gt 0) { [Math]::Round(($price / $prevC - 1) * 100, 2) } else { $null })
-      prevClose = $prevC
-      open = $null; high = To-Num $m.meta.regularMarketDayHigh; low = To-Num $m.meta.regularMarketDayLow
-      volume = To-Num $m.meta.regularMarketVolume; marketCap = $null
-      marketStatus = ''; session = ''
-      tradedAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$m.meta.regularMarketTime).ToOffset($kst).ToString('yyyy-MM-ddTHH:mm:sszzz')
+      price = $y.price; change = $y.change; changePct = $y.changePct; prevClose = $y.prevClose
+      open = $null; high = $y.high; low = $y.low; volume = $y.volume; marketCap = $null
+      marketStatus = $(if ($regular) { 'OPEN' } else { 'CLOSE' })
+      session = 'regularMarket'
+      tradedAt = $y.tradedAt
       source = 'yahoo'
     }
   } catch { [void]$errors.Add("quote-yahoo: $($_.Exception.Message)") }
@@ -179,7 +200,7 @@ function Get-Peer([string]$url, [switch]$Wrapped) {
 $peers = [ordered]@{}
 $peerDefs = @(
   @{ k = 'kospi'; u = 'https://m.stock.naver.com/api/index/KOSPI/basic'; w = $false },
-  @{ k = 'hynix'; u = 'https://m.stock.naver.com/api/stock/000660/basic'; w = $false },
+  @{ k = 'hynix'; u = 'https://m.stock.naver.com/api/stock/000660/basic'; w = $false; y = '000660.KS' },
   @{ k = 'micron'; u = 'https://api.stock.naver.com/stock/MU.O/basic'; w = $false },
   @{ k = 'sox'; u = 'https://api.stock.naver.com/index/.SOX/basic'; w = $false },
   @{ k = 'nvidia'; u = 'https://api.stock.naver.com/stock/NVDA.O/basic'; w = $false },
@@ -189,7 +210,12 @@ $peerDefs = @(
 )
 foreach ($pd in $peerDefs) {
   try {
-    if ($pd.w) { $peers[$pd.k] = Get-Peer $pd.u -Wrapped } else { $peers[$pd.k] = Get-Peer $pd.u }
+    if ($pd.y -and -not $regular) {
+      # A Korean stock outside the regular session: naver would give the NXT price, so use the regular close.
+      $y = Get-YahooQuote $pd.y
+      $peers[$pd.k] = [ordered]@{ price = $y.price; change = $y.change; changePct = $y.changePct; at = $y.tradedAt }
+    }
+    elseif ($pd.w) { $peers[$pd.k] = Get-Peer $pd.u -Wrapped } else { $peers[$pd.k] = Get-Peer $pd.u }
   } catch {
     [void]$errors.Add("peer-$($pd.k): $($_.Exception.Message)")
     $old = Get-Prop (Get-Prop $prevLive 'peers') $pd.k
